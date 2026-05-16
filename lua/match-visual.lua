@@ -1,106 +1,137 @@
---- @class MatchVisualConfig
---- @field min_length integer Minimum length of selection needed for highlighting
---- @field hl_group string Highlight group to use for highlighting
-
---- @type MatchVisualConfig
-local config = { min_length = 1, hl_group = "Visual" }
-
 local HL_GROUP = "VisualMatch"
-
--- Link configured highlight group to the new group
-vim.api.nvim_set_hl(0, HL_GROUP, { default = true, link = config.hl_group })
-
---- @alias SavedMatch { match_id: integer, win_id: integer }
-
---- @type SavedMatch[]
-local saved_matches = {}
 
 local M = {}
 
---- Convert lines to a plain text search pattern
---- @param lines string[]
---- @return string?
-local function lines_to_match_string(lines)
-  local escaped_lines = vim.tbl_map(function(s) return vim.fn.escape(s, "\\") end, lines)
-  local text = table.concat(escaped_lines, "\\n")
-  return text == "" and nil or "\\V" .. text
+---- @class MatchVisualConfig
+---- @field min_length integer Minimum length of selection needed for highlighting
+---- @field hl_group string Highlight group to use for highlighting
+M.opts = {
+  min_length = 1,
+  highlight = { link = "MatchParen" },
+  match_id = 118,
+}
+
+---- @alias SavedMatch { match_id: integer, win_id: integer }
+---- @type SavedMatch[]
+local saved_matches = {}
+
+local function normalize_query_text(lines)
+  assert(lines ~= nil, "Missing argument 'lines'")
+
+  local text = vim.fn.join(lines, "\\n")
+
+  return #text ~= 0 and text or nil
 end
 
---- Removes all saved matches
-function M.remove_matches()
+local function match_in_vselection(pos_tbl, lnum, line_len, start_idx, end_idx)
+  return lnum >= pos_tbl[1]
+    and lnum <= pos_tbl[3]
+    and start_idx >= (lnum == pos_tbl[1] and pos_tbl[2] or 1)
+    and end_idx <= (lnum == pos_tbl[3] and pos_tbl[4] or line_len)
+end
+
+local function get_screen_text()
+  local s_line = vim.fn.line("w0") - 1
+  local text_tbl = vim.api.nvim_buf_get_lines(0, s_line, vim.fn.line("w$"), false)
+
+  local screen_text = {}
+  for i, line in ipairs(text_tbl) do
+    table.insert(screen_text, { s_line + i, line })
+  end
+
+  return screen_text
+end
+
+local function add_query_matches(hl_group, pos, query_text)
+  local query_len = #vim.fn.join(query_text, " ")
+  query_text = normalize_query_text(query_text)
+
+  if not query_text or query_len < M.opts.min_length then
+    return nil
+  end
+
+  local wins = vim.api.nvim_tabpage_list_wins(0)
+
+  local start_idx = nil
+  local end_idx = nil
+  local match_positions = {}
+  local match_ids = {}
+
+  local subject_text = get_screen_text()
+  for _, line_info in ipairs(subject_text) do
+    local lnum = line_info[1]
+    local line = line_info[2]
+
+    start_idx = 1
+    while true do
+      start_idx, end_idx = line:find(query_text, start_idx, true)
+
+      if not start_idx then
+        break
+      end
+
+      if not match_in_vselection(pos, lnum, #line, start_idx, end_idx) then
+        table.insert(match_positions, { lnum, start_idx, query_len })
+      end
+
+      start_idx = end_idx + 1
+    end
+  end
+
+  for _, win_id in ipairs(wins) do
+    local match_id = vim.fn.matchaddpos(hl_group, match_positions, 100, -1, { window = win_id })
+    table.insert(match_ids, { match_id, win_id })
+  end
+
+  return match_ids
+end
+
+local function remove_visual_selection()
   for _, match in ipairs(saved_matches) do
-    pcall(vim.fn.matchdelete, match.match_id, match.win_id)
+    local match_id, win_id = match[1], match[2]
+    if match_id ~= -1 then
+      pcall(vim.fn.matchdelete, match_id, win_id)
+    end
   end
   saved_matches = {}
 end
 
--- deprecated name
-M.remove_visual_selection = M.remove_matches
+local function get_visual_pos(mode)
+  local pos_list =
+    vim.fn.getregionpos(vim.fn.getpos("v"), vim.fn.getpos("."), { type = mode, eol = true })
 
---- Add matches (highlighted patterns) to all windows in the current tabpage based on text between
---- start_pos and end_pos in the current buffer.
---- @params string[] lines lines of text to convert to matches
-local function add_matches(lines)
-  M.remove_matches()
-  -- calculate the length of raw input because escaping may add extra characters
-  local match_length = #table.concat(lines, " ")
-  local match_string = lines_to_match_string(lines)
+  local start_pos, end_pos = pos_list[1][1], pos_list[#pos_list][2]
+  local start_row, start_col = start_pos[2], start_pos[3]
+  local end_row, end_col = end_pos[2], end_pos[3]
 
-  if not match_string or match_length < config.min_length then
-    return
-  end
+  return { start_row, start_col, end_row, end_col }
+end
 
-  local wins = vim.api.nvim_tabpage_list_wins(0)
-  for _, win_id in ipairs(wins) do
-    local match_id = vim.fn.matchadd(HL_GROUP, match_string, 100, -1, { window = win_id })
-    if match_id ~= -1 then
-      table.insert(saved_matches, { match_id = match_id, win_id = win_id })
-    end
+local function get_query_text(pos)
+  return vim.api.nvim_buf_get_text(0, pos[1] - 1, pos[2] - 1, pos[3] - 1, pos[4], {})
+end
+
+local function match_visual()
+  remove_visual_selection()
+
+  local cur_mode = vim.fn.mode()
+  if vim.tbl_contains({ "v", "V" }, cur_mode) then
+    local pos_tbl = get_visual_pos(cur_mode)
+    local visual_text = get_query_text(pos_tbl)
+    local matches = add_query_matches(HL_GROUP, pos_tbl, visual_text)
+
+    saved_matches = matches or {}
   end
 end
 
---- Returns start and end positions of visual selection. 0-indexed.
---- @return integer[] Start position
---- @return integer[] End position
-local function current_selection_range()
-  local cursor = vim.fn.getpos(".")
-  local other = vim.fn.getpos("v")
-  local srow, scol = other[2] - 1, math.max(other[3] - 1, 0)
-  local erow, ecol = cursor[2] - 1, math.max(cursor[3] - 1, 0)
-  if (erow < srow) or (erow == srow and ecol < scol) then
-    srow, erow = erow, srow
-    scol, ecol = ecol, scol
-  end
-  return { srow, scol }, { erow, ecol }
+local function setup(user_cfg)
+  M.opts = vim.tbl_extend("force", M.opts, user_cfg or {})
+
+  vim.api.nvim_set_hl(0, HL_GROUP, M.opts["highlight"])
 end
 
-
---- Highlights the visual selection in all windows in the current tabpage.
-function M.match_visual()
-  local mode = vim.fn.mode()
-  if not vim.tbl_contains({ "v", "V" }, mode) then
-    return
-  end
-
-  local start_pos, end_pos = current_selection_range()
-  local lines = mode == "V"
-      and vim.api.nvim_buf_get_lines(0, start_pos[1], end_pos[1] + 1, false)
-      or vim.api.nvim_buf_get_text(0, start_pos[1], start_pos[2], end_pos[1], end_pos[2] + 1, {})
-
-  add_matches(lines)
-end
-
---- Configure the plugin
---- @param user_config MatchVisualConfig
-function M.setup(user_config)
-  user_config = user_config or {}
-  if user_config.min_length then
-    config.min_length = user_config.min_length
-  end
-  if user_config.hl_group then
-    config.hl_group = user_config.hl_group
-    vim.api.nvim_set_hl(0, HL_GROUP, { link = config.hl_group })
-  end
-end
-
-return M
+return {
+  setup = setup,
+  match_visual = match_visual,
+  remove_visual_selection = remove_visual_selection,
+}
